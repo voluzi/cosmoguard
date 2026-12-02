@@ -80,16 +80,29 @@ func DoWeighted[T any](ctx context.Context, gate *Gate, bytes *bytebudget.Budget
 	abort := func() {
 		gate.outage.resolve(op, false, false, false)
 	}
+	var claim OutcomeClaim
+	recordOutcome := func(executed, timedOut, healthy bool) {
+		if executed {
+			won, shared := claim.record()
+			if !won {
+				abort()
+				return
+			}
+			// A probe must run its own backend call to recover the gate.
+			healthy = healthy && !shared
+		}
+		gate.outage.resolve(op, timedOut, healthy, executed)
+		if timedOut && gate.observe != nil {
+			gate.observe("timeout")
+		}
+	}
 	expired := func(waitCtx context.Context, executed bool) (T, error) {
 		if err := ctx.Err(); err != nil {
-			gate.outage.resolve(op, false, false, false)
+			abort()
 			return zero, err
 		}
 		if errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
-			gate.outage.resolve(op, true, false, executed)
-			if gate.observe != nil {
-				gate.observe("timeout")
-			}
+			recordOutcome(executed, true, false)
 			return zero, fmt.Errorf("%w: %w", ErrTimeout, waitCtx.Err())
 		}
 		return zero, waitCtx.Err()
@@ -165,7 +178,8 @@ func DoWeighted[T any](ctx context.Context, gate *Gate, bytes *bytebudget.Budget
 
 	done := make(chan callResult[T])
 	workerDone := make(chan struct{})
-	go runWorker(waitCtx, gate.slots, lease, fn, done, workerDone)
+	opCtx := context.WithValue(waitCtx, outcomeClaimKey{}, &claim)
+	go runWorker(opCtx, gate.slots, lease, fn, done, workerDone)
 	select {
 	case <-waitCtx.Done():
 		return expired(waitCtx, true)
@@ -178,13 +192,39 @@ func DoWeighted[T any](ctx context.Context, gate *Gate, bytes *bytebudget.Budget
 		timedOut := errors.Is(res.err, ErrTimeout)
 		var domain healthyError
 		healthy := res.err == nil || errors.As(res.err, &domain)
-		gate.outage.resolve(op, timedOut, healthy, true)
-		if timedOut && gate.observe != nil {
-			gate.observe("timeout")
-		}
+		recordOutcome(true, timedOut, healthy)
 		<-workerDone
 		return res.value, res.err
 	}
+}
+
+type outcomeClaimKey struct{}
+
+// OutcomeClaim records once, or links to a batch leader's claim.
+type OutcomeClaim struct{ state atomic.Pointer[OutcomeClaim] }
+
+var recordedOutcome OutcomeClaim
+
+// OutcomeClaimFromContext returns the current gate worker's claim, if any.
+func OutcomeClaimFromContext(ctx context.Context) *OutcomeClaim {
+	claim, _ := ctx.Value(outcomeClaimKey{}).(*OutcomeClaim)
+	return claim
+}
+
+// Join links an unsettled call to the batch leader's claim.
+func (c *OutcomeClaim) Join(leader *OutcomeClaim) bool {
+	return c.state.CompareAndSwap(nil, leader)
+}
+
+func (c *OutcomeClaim) record() (won, shared bool) {
+	if c.state.CompareAndSwap(nil, &recordedOutcome) {
+		return true, false
+	}
+	leader := c.state.Load()
+	if leader == &recordedOutcome {
+		return false, false
+	}
+	return leader.state.CompareAndSwap(nil, &recordedOutcome), true
 }
 
 // HealthyError marks an adapter-recognized domain outcome, preserving its cause.

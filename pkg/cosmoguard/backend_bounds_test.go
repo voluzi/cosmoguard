@@ -178,10 +178,14 @@ func TestLimiterWholeAttemptTimeoutUsesLocalFallback(t *testing.T) {
 			require.Equal(t, int32(1), forwarded.Load())
 			require.Equal(t, before+2, testutil.ToFloat64(backendOperationFailuresCounter.WithLabelValues("limiter", "timeout")))
 			unblock()
-			require.Eventually(t, func() bool { return dm.unlocks.Load() == 2 }, 5*time.Second, time.Millisecond)
-			require.Equal(t, int32(2), dm.locks.Load())
-			require.Equal(t, int32(2), dm.gets.Load())
-			require.Equal(t, int32(2), dm.puts.Load(), "late writes are not retried")
+			require.Eventually(t, func() bool { return dm.unlocks.Load() == 1 }, 5*time.Second, time.Millisecond)
+			require.Equal(t, int32(1), dm.locks.Load())
+			require.Equal(t, int32(1), dm.gets.Load())
+			wantPuts := int32(0)
+			if stage == "put" || stage == "unlock" {
+				wantPuts = 1
+			}
+			require.Equal(t, wantPuts, dm.puts.Load(), "expired attempts do not start a write or retry one in progress")
 		})
 	}
 }

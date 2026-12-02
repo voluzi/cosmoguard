@@ -45,16 +45,18 @@ func TestLimiterFallbackEnforcesPerReplicaAndRecovers(t *testing.T) {
 			}
 		}
 		require.Equal(t, 3, allowed, "each replica must enforce its own burst during fallback")
+		wantUnlocks := int32(1)
 		t.Cleanup(func() {
 			unblock()
-			require.Eventually(t, func() bool { return dm.unlocks.Load() >= 12 }, 5*time.Second, time.Millisecond)
+			require.Eventually(t, func() bool { return dm.unlocks.Load() == wantUnlocks }, 5*time.Second, time.Millisecond)
 		})
 		if replica == 1 {
 			unblock()
-			require.Eventually(t, func() bool { return dm.unlocks.Load() >= 12 }, 5*time.Second, time.Millisecond)
+			require.Eventually(t, func() bool { return dm.unlocks.Load() == 1 }, 5*time.Second, time.Millisecond)
 			ok, _, err := limiter.Allow(t.Context(), "same-key")
 			require.NoError(t, err)
 			require.True(t, ok, "recovered shared backend must be used even though local bucket is exhausted")
+			wantUnlocks++
 		}
 	}
 }
@@ -91,8 +93,9 @@ func TestLimiterFallbackCapacityDecision(t *testing.T) {
 	dm := &stalledDMap{release: release, stage: "get"}
 	limiter.(*boundedRateLimiter).RateLimiter = &olricRateLimiter{dm: dm, locks: dm, rate: cfg.Rate.PerSecond, burst: 1, refillExp: time.Minute}
 	var wg sync.WaitGroup
-	for range limiterOperationCapacity {
-		wg.Go(func() { _, _, err := limiter.Allow(context.Background(), "parked"); require.NoError(t, err) })
+	for i := range limiterOperationCapacity {
+		key := fmt.Sprintf("parked:%d", i)
+		wg.Go(func() { _, _, err := limiter.Allow(context.Background(), key); require.NoError(t, err) })
 	}
 	require.Eventually(t, func() bool { return dm.gets.Load() == limiterOperationCapacity }, 5*time.Second, time.Millisecond)
 	before := testutil.ToFloat64(backendOperationFailuresCounter.WithLabelValues("limiter", "rejected"))
