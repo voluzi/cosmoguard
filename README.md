@@ -42,8 +42,8 @@ v5 compatibility; v3 configurations can use `cosmoguard migrate-config`.
   same olric runtime in cluster mode, so configured rates stay correct
   under HPA without an external store. The 1s clustered caller budget includes
   up to 500ms in the queue, with 2,048 outstanding slots per runtime. Each batch
-  has an operation budget of at most 1s. Timeout, saturation, or backend errors use
-  one bounded local limiter per rule with the same rate, burst, and scope.
+  has an operation budget of at most 1s. Timeout, saturation, lock contention,
+  or backend errors use one bounded local limiter per rule with the same rate, burst, and scope.
   When shared and local decisions coexist, the aggregate rate can reach the
   shared rate plus one local rate per replica, or (N + 1) times the configured
   rate, plus local bursts around transitions. The embedded limiter uses the
