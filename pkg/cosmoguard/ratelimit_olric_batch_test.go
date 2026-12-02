@@ -366,6 +366,60 @@ func TestOlricRateLimiterRecordsTimeoutAfterLeaderDeadline(t *testing.T) {
 	})
 }
 
+func TestOlricRateLimiterCountsLeaderGateTimeoutOnce(t *testing.T) {
+	for _, followerExpires := range []bool{false, true} {
+		name := "follower receives timeout"
+		if followerExpires {
+			name = "follower gate also expires"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				first, unblockFirst := boundedTestRelease(t)
+				defer unblockFirst()
+				batch, unblockBatch := boundedTestRelease(t)
+				defer unblockBatch()
+				dm := &batchTestDMap{get: func(_ context.Context, call int32) error {
+					if call == 1 {
+						<-first
+						return olric.ErrKeyNotFound
+					}
+					<-batch
+					return olric.ErrOperationTimeout
+				}}
+				var timeouts atomic.Int32
+				gate := boundedcall.NewRecovering(8, limiterOperationBudget, func(outcome string) {
+					if outcome == "timeout" {
+						timeouts.Add(1)
+					}
+				}, nil)
+				l := newTestBatchLimiter(t, dm, gate)
+				firstResult, leader, follower := make(chan limiterTestDecision, 1), make(chan limiterTestDecision, 1), make(chan limiterTestDecision, 1)
+				go callTestLimiter(t.Context(), l, "hot", firstResult)
+				synctest.Wait()
+				go callTestLimiter(t.Context(), l, "hot", leader)
+				synctest.Wait()
+				time.Sleep(limiterQueueWait / 2)
+				go callTestLimiter(t.Context(), l, "hot", follower)
+				synctest.Wait()
+				unblockFirst()
+				require.NoError(t, (<-firstResult).err)
+				res := <-leader
+				require.NoError(t, res.err)
+				require.True(t, res.allowed)
+				require.EqualValues(t, 1, timeouts.Load(), "the leader's gate timed out")
+				if !followerExpires {
+					unblockBatch()
+				}
+				res = <-follower
+				require.NoError(t, res.err)
+				require.True(t, res.allowed)
+				require.EqualValues(t, 2, dm.gets.Load())
+				require.EqualValues(t, 1, timeouts.Load(), "the batch must not record a second timeout")
+			})
+		})
+	}
+}
+
 func TestOlricRateLimiterBatchedFollowerWaitsForDecision(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		first, unblockFirst := boundedTestRelease(t)
@@ -450,7 +504,7 @@ func TestOlricRateLimiterStuckLeaderTakeover(t *testing.T) {
 				}
 				unblockFirst()
 				synctest.Wait()
-				require.NoError(t, (<-old).err)
+				require.ErrorIs(t, (<-old).err, context.DeadlineExceeded)
 				if live {
 					require.EqualValues(t, 2, dm.gets.Load(), "the old waiter must queue behind the replacement leader")
 					unblockSecond()
@@ -462,6 +516,7 @@ func TestOlricRateLimiterStuckLeaderTakeover(t *testing.T) {
 				require.True(t, a.allowed, "the migrated waiters keep arrival order")
 				require.False(t, b.allowed)
 				require.EqualValues(t, 3, dm.gets.Load())
+				require.EqualValues(t, 2, dm.puts.Load(), "the stale leader must not write after its Get returns")
 				require.Empty(t, l.queues)
 			})
 		})

@@ -40,14 +40,15 @@ v5 compatibility; v3 configurations can use `cosmoguard migrate-config`.
 - **Rate limiting** with `per-ip`, `global`, and (post-auth) `per-
   identity` scopes. Buckets are sharded across replicas through the
   same olric runtime in cluster mode, so configured rates stay correct
-  under HPA without an external store. Clustered attempts wait at most 1s
-  with 2,048 outstanding slots. Timeout, saturation, or backend errors use
+  under HPA without an external store. The 1s clustered caller budget includes
+  up to 500ms in the queue, with 2,048 outstanding slots per runtime. Each batch
+  has an operation budget of at most 1s. Timeout, saturation, or backend errors use
   one bounded local limiter per rule with the same rate, burst, and scope.
   When shared and local decisions coexist, the aggregate rate can reach the
   shared rate plus one local rate per replica, or (N + 1) times the configured
-  rate, plus local bursts around transitions. The embedded limiter also uses
-  per-key batching and local fallback, with a 500ms queue wait and a 1s
-  batch operation budget. It does not add an admission pool.
+  rate, plus local bursts around transitions. The embedded limiter uses the
+  same per-key queue and batch limits and local fallback without adding an
+  admission pool.
   `rateLimit.failureMode` is deprecated and ignored; the per-replica limiter
   decides on backend failure. The key remains accepted and validated in v6.
   See [cluster behavior](CONFIG.md#cluster-mode) for limits and metrics.

@@ -26,7 +26,6 @@ type limiterSignal struct {
 	allowed bool
 	retry   time.Duration
 	err     error
-	claim   *boundedcall.OutcomeClaim
 }
 
 type limiterWaiterState uint8
@@ -42,6 +41,7 @@ type limiterWaiter struct {
 	deadline time.Time
 	queue    *limiterQueue
 	state    limiterWaiterState
+	claim    *boundedcall.OutcomeClaim
 }
 
 type limiterQueue struct {
@@ -67,7 +67,7 @@ func (l *olricRateLimiter) Allow(ctx context.Context, key string) (bool, time.Du
 		l.mu.Unlock()
 		return l.lead(ctx, fullKey, q, nil)
 	}
-	w := &limiterWaiter{ch: make(chan limiterSignal, 1), deadline: deadline, queue: q, state: limiterQueued}
+	w := &limiterWaiter{ch: make(chan limiterSignal, 1), deadline: deadline, queue: q, claim: boundedcall.OutcomeClaimFromContext(ctx)}
 	q.pending = append(q.pending, w)
 	l.mu.Unlock()
 
@@ -80,7 +80,6 @@ func (l *olricRateLimiter) Allow(ctx context.Context, key string) (bool, time.Du
 			if signal.lead {
 				return l.lead(ctx, fullKey, nil, w)
 			}
-			boundedcall.MarkSharedResult(ctx, signal.claim)
 			if err := ctx.Err(); err != nil {
 				return false, 0, err
 			}
@@ -119,10 +118,18 @@ func (l *olricRateLimiter) lead(ctx context.Context, fullKey string, q *limiterQ
 		}
 		q = w.queue
 		q.started = time.Now()
-		for _, next := range q.pending {
+		w.state = limiterBatched
+		claim := w.claim
+		followers = slices.DeleteFunc(q.pending[1:], func(next *limiterWaiter) bool {
 			next.state = limiterBatched
-		}
-		followers = q.pending[1:]
+			if next.claim == nil {
+				return false
+			}
+			if claim == nil {
+				claim = &boundedcall.OutcomeClaim{}
+			}
+			return !next.claim.Join(claim)
+		})
 		q.pending = nil
 		l.mu.Unlock()
 	}
@@ -157,14 +164,8 @@ func (l *olricRateLimiter) lead(ctx context.Context, fullKey string, q *limiterQ
 	var retry time.Duration
 	err := errLimiterBatchInterrupted
 	defer func() {
-		var claim *boundedcall.OutcomeClaim
-		if len(followers) > 0 && ctx.Err() != nil {
-			claim = &boundedcall.OutcomeClaim{}
-		}
 		for i, follower := range followers {
-			decision := limiterDecision(i+1, granted, retry, err)
-			decision.claim = claim
-			follower.ch <- decision
+			follower.ch <- limiterDecision(i+1, granted, retry, err)
 		}
 		if lock != nil {
 			uctx, cancel := context.WithTimeout(context.WithoutCancel(bctx), 500*time.Millisecond)

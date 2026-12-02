@@ -122,6 +122,9 @@ func (l *olricRateLimiter) decide(ctx context.Context, fullKey string, n int) (i
 	if err != nil {
 		return 0, 0, fmt.Errorf("rate limiter: encode: %w", err)
 	}
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
 	if err := l.dm.Put(ctx, fullKey, blob, olric.EX(l.refillExp)); err != nil {
 		return 0, 0, fmt.Errorf("rate limiter: put: %w", err)
 	}

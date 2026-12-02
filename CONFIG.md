@@ -472,7 +472,7 @@ the backend attempt. The batch runs for up to **1s**, capped by the latest
 participant deadline if every participant has one. Followers are sent their
 decisions before unlock; the next batch waits for unlock to finish.
 Queue expiry and backend stalls use local fallback with
-`reason="timeout"`. At capacity (**2,048** outstanding slots per process) or
+`reason="timeout"`. At capacity (**2,048** outstanding slots per runtime) or
 on backend errors, the local bucket also decides.
 
 Each rule owns one existing in-memory limiter for fallback, with the same rate,
@@ -534,7 +534,8 @@ timestamp still determines freshness. A caller arriving after a limiter batch
 has stalled for **2s** can start a new batch for the same key. When the stalled
 batch finishes, callers still on its queue join the current queue. The
 distributed lock still controls access, but its lease cannot protect a stalled
-critical section after it expires.
+critical section after it expires. A limiter batch checks its deadline before
+starting a write; a write already in progress can still finish late.
 Bounded workers recover backend panics into errors, log the stack once at error
 level, and release their slots.
 
@@ -545,8 +546,8 @@ rejections. Its labels are `backend` (`l2`, `limiter`, or `replay`) and `outcome
 limiter lock contention, backend panics, or caller context cancellation/deadlines.
 Gate-budget expiry or an executed Olric operation-timeout reply counts as a
 backend timeout. Limiter queue expiry also counts here for gated (clustered)
-calls. A follower can record the batch outcome if the leader has already
-stopped waiting when the decision is ready. Each caller's local fallback is
+calls. After callers join a batch, the gate records only the first eligible
+result or gate timeout for that batch. Each caller's local fallback is
 counted separately. Bounded cache failures, local L2 admission/size/encoding
 skips and all limiter fallback decisions log at debug level. L2 write skips
 with `reason="backend"` and other cache errors remain errors.
@@ -594,7 +595,7 @@ when the backend has recovered. It records the last observed outage state, not
 an active health check. Closed runtimes decrement their L2 state. No new YAML
 settings are required.
 
-The three pools retain at most 2,688 backend workers: 128 L2, 2,048 limiter,
+Each runtime's three pools retain at most 2,688 backend workers: 128 L2, 2,048 limiter,
 and 512 replay. Parked L2 writes retain at most 1 MiB of encoded payload per
 slot (including spare encoder capacity), or **128 MiB** across the L2 pool.
 Runtime stacks, contexts and result channels add overhead. This is not a hard
