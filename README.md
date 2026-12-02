@@ -105,7 +105,7 @@ curl -s https://get.voluzi.com/cosmoguard! | bash
 ```
 
 ### Prerequisites
-- Go 1.27.3+ (for building from source).
+- Go 1.27.4+ (for building from source).
 
 ### Docker
 
