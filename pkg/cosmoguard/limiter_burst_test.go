@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"github.com/voluzi/cosmoguard/v6/internal/boundedcall"
 	"github.com/voluzi/cosmoguard/v6/pkg/cache"
@@ -132,20 +133,52 @@ func TestClusterLimiterHealthyBurstAdmission(t *testing.T) {
 	})
 }
 
-func TestClusterLimiterContentionDeniesWithinBudget(t *testing.T) {
+func TestClusterLimiterContentionUsesLocalFallback(t *testing.T) {
 	cr := newEmbeddedClusterRuntimeForTest(t)
-	limiter, err := newRuleRateLimiter(RateLimitConfig{Rate: Rate{PerSecond: 5}, Burst: 5}, &CacheGlobalConfig{Cluster: &ClusterConfig{}}, cr.Client(), "contention")
+	limiter, err := newRuleRateLimiter(RateLimitConfig{Rate: Rate{PerSecond: 0.001}, Burst: 2}, &CacheGlobalConfig{Cluster: &ClusterConfig{}}, cr.Client(), "contention", cr.limiterOperations)
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, limiter.Close()) })
 	raw := limiter.(*boundedRateLimiter).RateLimiter.(*olricRateLimiter)
-	lock, err := raw.locks.LockWithTimeout(t.Context(), "contention:key", 2*time.Second, time.Second)
+	lock, err := raw.locks.LockWithTimeout(t.Context(), "contention:key", 10*time.Second, time.Second)
 	require.NoError(t, err)
-	defer lock.Unlock(context.Background())
-	allowed, retry, err := limiter.Allow(t.Context(), "key")
-	require.NoError(t, err, "ordinary lock contention must not enter the backend failure policy")
-	require.False(t, allowed)
-	require.Zero(t, retry)
+	t.Cleanup(func() { _ = lock.Unlock(context.Background()) })
+	allowedCount := limiterFallbackCounter.WithLabelValues("lock_contention", "allowed")
+	deniedCount := limiterFallbackCounter.WithLabelValues("lock_contention", "denied")
+	timeoutCount := backendOperationFailuresCounter.WithLabelValues("limiter", "timeout")
+	beforeAllowed, beforeDenied, beforeTimeout := testutil.ToFloat64(allowedCount), testutil.ToFloat64(deniedCount), testutil.ToFloat64(timeoutCount)
+
+	type result struct {
+		allowed bool
+		retry   time.Duration
+		err     error
+	}
+	results := make(chan result, 3)
+	start := make(chan struct{})
+	for range cap(results) {
+		go func() {
+			<-start
+			allowed, retry, err := limiter.Allow(t.Context(), "key")
+			results <- result{allowed, retry, err}
+		}()
+	}
+	close(start)
+	admitted := 0
+	for range cap(results) {
+		res := <-results
+		require.NoError(t, res.err)
+		if res.allowed {
+			admitted++
+		} else {
+			require.Positive(t, res.retry, "a local denial includes retry-after")
+		}
+	}
+	require.Equal(t, 2, admitted)
+	require.Equal(t, beforeAllowed+2, testutil.ToFloat64(allowedCount))
+	require.Equal(t, beforeDenied+1, testutil.ToFloat64(deniedCount))
+	require.Equal(t, beforeTimeout, testutil.ToFloat64(timeoutCount))
+
 	require.NoError(t, lock.Unlock(t.Context()))
-	allowed, _, err = limiter.Allow(t.Context(), "key")
+	allowed, _, err := limiter.Allow(t.Context(), "key")
 	require.NoError(t, err)
-	require.True(t, allowed)
+	require.True(t, allowed, "the shared bucket still has tokens after local fallback")
 }

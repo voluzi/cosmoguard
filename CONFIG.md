@@ -462,14 +462,18 @@ timeouts filter isolated delays; the one-second cooldown bounds recovery traffic
 The state applies across that gate, so a slow partition can temporarily send other
 partitions to L1/upstream. Separate limiter and replay pools remain independent.
 
-Clustered limiter attempts retain v5.1.0's token-bucket algorithm and 250ms
-lock-contention deadline. A separate **1s** caller-wait budget covers the whole
-lock/read/write/unlock attempt, with **2,048** outstanding slots per process.
-At capacity, no attempt is queued: the request immediately uses a local bucket.
-The 1s budget leaves 750ms beyond the contention deadline for other work; it
-was validated with two RF2/quorum1 loopback members and bursts up to 6,000 calls.
-A completed contention timeout still denies without falling back. An attempt
-that times out or returns a backend error uses the same local bucket path.
+Each pod coalesces concurrent limiter calls for the same key. One caller takes
+the distributed lock and updates the shared token bucket for its batch. If the
+lock can't be acquired within **250ms**, the local bucket decides
+(`reason="lock_contention"`). Raising `burst` does not change the waits.
+Callers wait up to **500ms** to join a batch. Once included, they wait for its
+decision within the **1s** clustered caller budget, which covers queuing and
+the backend attempt. The batch runs for up to **1s**, capped by the latest
+participant deadline if every participant has one. Followers are sent their
+decisions before unlock; the next batch waits for unlock to finish.
+Queue expiry and backend stalls use local fallback with
+`reason="timeout"`. At capacity (**2,048** outstanding slots per process) or
+on backend errors, the local bucket also decides.
 
 Each rule owns one existing in-memory limiter for fallback, with the same rate,
 burst, scope, and key. It holds at most 100,000 buckets, with a 10-minute idle
@@ -479,10 +483,11 @@ shared writes. The clustered limiter gate uses the same three-timeout,
 one-second, single-request-probe outage state as L2. Admission and outage
 state belong to each runtime, so failures in one embedded guard do not divert
 another guard. Replay has its own runtime admission gate without outage state. During an outage requests
-immediately use the existing per-replica bucket. A healthy clustered allowance,
-denial or contention result closes it. Token-bucket math, locking and the 250ms
-contention deadline are unchanged. A failed limiter constructor uses
-local buckets and is retried on rule reload.
+immediately use the existing per-replica bucket. A recovery probe closes the
+outage if its own backend attempt returns a healthy allowance, denial or
+contention result. A probe that joins another caller's batch leaves the outage
+open. A failed limiter constructor uses local buckets and is retried on rule
+reload.
 
 While falling back, limits are per replica: across N replicas a client can
 receive up to N times the configured rate if only local buckets are deciding.
@@ -513,20 +518,23 @@ Replay deliberately has no outage suppression: every request still attempts its
 own bounded atomic NX check. Skipping checks during a gate-wide outage would
 admit tokens that an available partition could still reject.
 
-Non-clustered deployments use the same response storage and byte gate. They add
-no limiter or replay admission pools, retain the embedded limiter's 250ms
-contention deadline, and share the 45s startup default. The healthy limiter
-algorithm is unchanged. Embedded limiter errors, failed constructors, or a missing primary
-limiter use the same per-rule local fallback; a rate-limited rule never bypasses
-its limit because the primary is unavailable. Caller cancellation observed before
-local fallback begins returns the context error without consuming a fallback token or counting a fallback.
+Non-clustered deployments use the same response storage and byte gate and share
+the 45s startup default. They add no limiter or replay admission pools. The
+embedded limiter uses the same per-key batching, contention waits and local
+fallback. Embedded limiter errors, failed constructors, or a missing primary
+limiter also use per-rule local fallback. Caller cancellation observed before
+local fallback begins returns the context error without consuming a fallback
+token or counting a fallback.
 
 Underlying olric calls may ignore cancellation, so each slot stays occupied until
 the actual call returns. Late writes or token consumption are possible after the
 client stops waiting. Per-pod write locks can be released before timed-out Puts
 finish; an older write can overwrite a newer one, but the embedded stored-at
-timestamp still determines freshness. The limiter's existing 2s lease does not
-guarantee mutual exclusion for a critical section stalled beyond that lease.
+timestamp still determines freshness. A caller arriving after a limiter batch
+has stalled for **2s** can start a new batch for the same key. When the stalled
+batch finishes, callers still on its queue join the current queue. The
+distributed lock still controls access, but its lease cannot protect a stalled
+critical section after it expires.
 Bounded workers recover backend panics into errors, log the stack once at error
 level, and release their slots.
 
@@ -534,10 +542,14 @@ level, and release their slots.
 rejections. Its labels are `backend` (`l2`, `limiter`, or `replay`) and `outcome`
 (`timeout`, `rejected` or `unavailable`) for L2 and limiter, plus replay
 `timeout`: seven live combinations. Replay waits for capacity and never emits `rejected`. It does not count cache misses,
-ordinary contention denials, backend panics, or caller context cancellation/deadlines.
-Gate-budget expiry or an executed Olric operation-timeout reply counts as a backend timeout. Bounded cache failures, local L2 admission/size/encoding skips and all limiter
-fallback decisions log at debug level. L2 write skips with `reason="backend"`
-and other cache errors remain errors.
+limiter lock contention, backend panics, or caller context cancellation/deadlines.
+Gate-budget expiry or an executed Olric operation-timeout reply counts as a
+backend timeout. Limiter queue expiry also counts here for gated (clustered)
+calls. A follower can record the batch outcome if the leader has already
+stopped waiting when the decision is ready. Each caller's local fallback is
+counted separately. Bounded cache failures, local L2 admission/size/encoding
+skips and all limiter fallback decisions log at debug level. L2 write skips
+with `reason="backend"` and other cache errors remain errors.
 JWT replay failures retain their warning for the existing security audit path.
 
 Storage metrics use only `pool="response"` or `pool="security"`:
@@ -566,13 +578,15 @@ Counters are process cumulative and never label keys, tenants or DMap names.
 With the shared L1, the counter is attributed to the protocol that lost the entry,
 so one protocol's writes can increment another protocol's counter.
 
-`cosmoguard_rate_limit_local_fallback_total` records local decisions with eight
-combinations: `reason` (`timeout`, `capacity`, `backend_error`, `backend_unavailable`) and `outcome`
-(`allowed`, `denied`). Healthy bursts can also enter local fallback at capacity
-or when the attempt exceeds 1s. Alert on
+`cosmoguard_rate_limit_local_fallback_total` records local decisions with ten
+combinations: `reason` (`timeout`, `capacity`, `backend_error`, `backend_unavailable`,
+`lock_contention`) and `outcome`
+(`allowed`, `denied`). Healthy bursts can also enter local fallback at capacity,
+after 500ms in the queue, or when the 1s caller budget expires. Alert on
 `cosmoguard_rate_limit_local_fallback_total{reason="capacity"}` to detect limiter
-pool saturation. Replay retains its existing error policy when
-either 100ms budget expires.
+pool saturation. A rise in `reason="lock_contention"` can indicate competition
+for the same key across replicas or runtimes, or a slow lock holder.
+Replay retains its existing error policy when either 100ms budget expires.
 `cosmoguard_backend_unavailable_gates{backend}` counts outage gates, including a
 probe in progress, with fixed labels `l2`, `limiter`, and `replay` (always zero).
 Recovery requires a real request: on an idle pod this gauge can remain open even
@@ -1000,6 +1014,7 @@ rateLimit:
 ```
 
 With a `cache.cluster` block present, rate-limit buckets are sharded across replicas through olric so the configured rate is a true cluster-wide budget. In single-pod / embedded olric mode the rate is enforced per pod.
+See [cluster mode](#cluster-mode) for how same-key batching and lock contention affect shared and local decisions.
 
 `rateLimit.failureMode` is deprecated and ignored, and remains accepted in v6. Existing `fail-open` and `fail-closed` values remain valid.
 On backend failure, the per-replica limiter decides in all modes across HTTP,

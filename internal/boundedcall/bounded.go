@@ -165,7 +165,9 @@ func DoWeighted[T any](ctx context.Context, gate *Gate, bytes *bytebudget.Budget
 
 	done := make(chan callResult[T])
 	workerDone := make(chan struct{})
-	go runWorker(waitCtx, gate.slots, lease, fn, done, workerDone)
+	var shared atomic.Pointer[OutcomeClaim]
+	opCtx := context.WithValue(waitCtx, sharedResultKey{}, &shared)
+	go runWorker(opCtx, gate.slots, lease, fn, done, workerDone)
 	select {
 	case <-waitCtx.Done():
 		return expired(waitCtx, true)
@@ -175,15 +177,39 @@ func DoWeighted[T any](ctx context.Context, gate *Gate, bytes *bytebudget.Budget
 			<-workerDone
 			return value, err
 		}
+		claim := shared.Load()
+		if claim != nil && (claim == &sharedWithoutClaim || !claim.recorded.CompareAndSwap(false, true)) {
+			abort()
+			<-workerDone
+			return res.value, res.err
+		}
 		timedOut := errors.Is(res.err, ErrTimeout)
 		var domain healthyError
 		healthy := res.err == nil || errors.As(res.err, &domain)
-		gate.outage.resolve(op, timedOut, healthy, true)
+		// A probe must run its own backend call to recover the gate.
+		gate.outage.resolve(op, timedOut, healthy && claim == nil, true)
 		if timedOut && gate.observe != nil {
 			gate.observe("timeout")
 		}
 		<-workerDone
 		return res.value, res.err
+	}
+}
+
+type sharedResultKey struct{}
+
+// OutcomeClaim lets one caller whose gate accepts a shared result record it.
+type OutcomeClaim struct{ recorded atomic.Bool }
+
+var sharedWithoutClaim OutcomeClaim
+
+// MarkSharedResult makes a result neutral unless this caller wins the optional claim.
+func MarkSharedResult(ctx context.Context, claim *OutcomeClaim) {
+	if shared, ok := ctx.Value(sharedResultKey{}).(*atomic.Pointer[OutcomeClaim]); ok {
+		if claim == nil {
+			claim = &sharedWithoutClaim
+		}
+		shared.Store(claim)
 	}
 }
 

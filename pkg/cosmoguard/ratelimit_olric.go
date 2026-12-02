@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/vmihailenco/msgpack/v5"
@@ -14,24 +15,7 @@ import (
 	"github.com/voluzi/cosmoguard/v6/internal/boundedcall"
 )
 
-// olricRateLimiter is the cluster-aware token-bucket implementation: the
-// per-bucket state lives in an olric DMap, replicated to peers at the
-// configured ReplicaCount. Every Allow() round-trips the bucket through
-// the partition owner, so two cosmoguard pods rate-limiting the same key
-// share a single token budget — that's the whole point of running olric.
-//
-// Algorithm: standard GCRA-style token bucket, identical math to
-// redisRateLimiter. Atomicity comes from an olric distributed Lock held
-// across read → compute → write. Lock takes ~one extra RTT vs Redis's
-// EVAL-driven single-shot, but olric's local-partition fast-path makes
-// it free for keys hashing to this node, and we don't need scripting
-// machinery to extend the limiter logic later.
-//
-// Contention handling: if Lock times out (another pod is mid-update for
-// the same key), we treat that as transient backpressure and deny the
-// request rather than block the proxy hot path. The next request from
-// the same key retries; under steady-state load this is rare because
-// each Allow holds the lock for sub-millisecond.
+// olricRateLimiter coalesces same-key calls per pod and updates each batch under a distributed lock.
 type olricRateLimiter struct {
 	dm        olric.DMap
 	locks     olric.DMap    // separate DMap for distributed locks — see comment below
@@ -39,11 +23,11 @@ type olricRateLimiter struct {
 	burst     float64       // max bucket size
 	keyspace  string        // prefix so multiple cosmoguards don't collide
 	refillExp time.Duration // bucket TTL, so idle keys fall out of memory
+	mu        sync.Mutex
+	queues    map[string]*limiterQueue
 }
 
-// bucketState is the per-key serialised state — msgpack-encoded and
-// stored as the DMap value. Keep this small: it's read and written on
-// every Allow() call.
+// bucketState is the msgpack value stored for each bucket.
 type bucketState struct {
 	Tokens float64 `msgpack:"t"`
 	Last   int64   `msgpack:"l"` // unix millis at last update
@@ -79,16 +63,7 @@ func newOlricRateLimiter(client *olric.EmbeddedClient, cfg RateLimitConfig, keys
 		return nil, fmt.Errorf("rate limiter: dmap: %w", err)
 	}
 
-	// Locks live in a SEPARATE DMap so the lock-token keyspace and the
-	// bucket-value keyspace can't intersect regardless of caller input.
-	// Olric's Lock stores its random token under the supplied key in the
-	// same DMap the call was made on (see comment in Allow); parking it
-	// in the bucket DMap was a latent footgun — a caller-supplied
-	// identity ending in ":lock" would let one user's bucket key land on
-	// another user's lock key, silently resetting that bucket on every
-	// Allow and breaking Unlock for the holder. With locks isolated, no
-	// key collision is structurally possible regardless of what identity
-	// names an external validator returns.
+	// A separate DMap keeps Olric lock tokens from colliding with bucket values.
 	locks, err := client.NewDMap(rateLimitLocksDMap)
 	if err != nil {
 		return nil, fmt.Errorf("rate limiter: locks dmap: %w", err)
@@ -112,98 +87,70 @@ func newOlricRateLimiter(client *olric.EmbeddedClient, cfg RateLimitConfig, keys
 	}, nil
 }
 
-// Allow updates one bucket under an olric distributed lock. Lock contention
-// denies without retry-after; clustered backend failures use local fallback.
-// Clustered proxies bound caller waiting around this entire attempt.
-func (l *olricRateLimiter) Allow(ctx context.Context, key string) (bool, time.Duration, error) {
-	fullKey := l.keyspace + ":" + key
-	// Olric's Lock stores its random token at the supplied key in the
-	// DMap it was called on. We deliberately use a SEPARATE DMap for
-	// locks so the lock token can never end up at a key that happens to
-	// match another caller's bucket key (which would silently reset the
-	// bucket on the next Get and break Unlock for the lock holder). With
-	// the split, the lock key is just fullKey verbatim — same string
-	// across all pods so they converge on the same lock object.
-
-	// The contention deadline starts after olric's initial Put; the outer
-	// clustered attempt budget also bounds waits that ignore cancellation.
-	lock, err := l.locks.LockWithTimeout(ctx, fullKey, 2*time.Second, 250*time.Millisecond)
-	if err != nil {
-		if errors.Is(err, olric.ErrLockNotAcquired) {
-			// Contention is itself a signal of load. Deny rather
-			// than queue — keeps the proxy hot path bounded.
-			return false, 0, nil
+func (l *olricRateLimiter) lockBucket(ctx context.Context, fullKey string) (olric.LockContext, error) {
+	lock, err := l.locks.LockWithTimeout(ctx, fullKey, limiterLockLease, limiterLockWait)
+	if errors.Is(err, olric.ErrLockNotAcquired) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		return false, 0, err
+		return nil, errLimiterLockContention
 	}
-	// Unlock must succeed even when the request context has been
-	// cancelled (client hangup mid-Allow). Reusing the request ctx here
-	// silently no-ops Unlock on cancellation; the bucket then stays
-	// locked for the 2 s lease, denying every concurrent request on the
-	// same key as "contention" for that whole window. Detach the ctx so
-	// Unlock actually runs, capped at a short deadline so a half-dead
-	// peer is asked to finish promptly; olric may ignore this deadline.
-	defer func() {
-		uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 500*time.Millisecond)
-		defer cancel()
-		_ = lock.Unlock(uctx)
-	}()
+	return lock, err
+}
 
+func (l *olricRateLimiter) decide(ctx context.Context, fullKey string, n int) (int, time.Duration, error) {
 	nowMs := time.Now().UnixMilli()
 
-	// Read existing bucket state. ErrKeyNotFound is the cold-start path.
 	var st bucketState
 	resp, err := l.dm.Get(ctx, fullKey)
 	switch {
 	case err == nil:
 		blob, berr := resp.Byte()
 		if berr != nil {
-			return false, 0, fmt.Errorf("rate limiter: decode response: %w", berr)
+			return 0, 0, fmt.Errorf("rate limiter: decode response: %w", berr)
 		}
 		if uerr := msgpack.Unmarshal(blob, &st); uerr != nil {
-			// Corrupt blob (older format, partial write under crash).
-			// Reset to a fresh bucket rather than fail the request.
 			st = bucketState{}
 		}
 	case errors.Is(err, olric.ErrKeyNotFound):
-		// fresh bucket
 	default:
-		return false, 0, fmt.Errorf("rate limiter: get: %w", err)
+		return 0, 0, fmt.Errorf("rate limiter: get: %w", err)
 	}
 
+	st, granted, retry := l.take(st, nowMs, n)
+	blob, err := msgpack.Marshal(&st)
+	if err != nil {
+		return 0, 0, fmt.Errorf("rate limiter: encode: %w", err)
+	}
+	if err := l.dm.Put(ctx, fullKey, blob, olric.EX(l.refillExp)); err != nil {
+		return 0, 0, fmt.Errorf("rate limiter: put: %w", err)
+	}
+	return granted, retry, nil
+}
+
+func (l *olricRateLimiter) take(st bucketState, nowMs int64, n int) (bucketState, int, time.Duration) {
 	if st.Last == 0 {
 		st.Tokens = l.burst
 		st.Last = nowMs
 	}
 
-	// Refill since last update. Clock skew between pods is bounded by
-	// NTP (which the operator runs anyway for olric to work at all), so
-	// we treat nowMs - st.Last conservatively: any negative interval (a
-	// pod with a backwards clock) is dropped to zero — no spurious
-	// tokens minted by a misbehaving peer.
+	// Ignore negative elapsed time from clock skew between pods.
 	elapsed := float64(nowMs-st.Last) / 1000.0
 	if elapsed > 0 {
 		st.Tokens = math.Min(l.burst, st.Tokens+elapsed*l.rate)
 	}
 
-	allowed := false
-	var retryAfter time.Duration
+	granted := 0
 	if st.Tokens >= 1 {
-		st.Tokens -= 1
-		allowed = true
-	} else {
+		granted = int(min(float64(n), math.Floor(st.Tokens)))
+		st.Tokens -= float64(granted)
+	}
+	var retryAfter time.Duration
+	if granted < n {
 		retryAfter = time.Duration(math.Ceil((1-st.Tokens)/l.rate*1000)) * time.Millisecond
 	}
 	st.Last = nowMs
-
-	blob, err := msgpack.Marshal(&st)
-	if err != nil {
-		return false, 0, fmt.Errorf("rate limiter: encode: %w", err)
-	}
-	if err := l.dm.Put(ctx, fullKey, blob, olric.EX(l.refillExp)); err != nil {
-		return false, 0, fmt.Errorf("rate limiter: put: %w", err)
-	}
-	return allowed, retryAfter, nil
+	return st, granted, retryAfter
 }
 
 // Close is a no-op: the olric client is owned by the surrounding
@@ -246,7 +193,9 @@ func (l *boundedRateLimiter) Allow(ctx context.Context, key string) (bool, time.
 		return res.allowed, res.retry, nil
 	}
 	reason := "backend_error"
-	if errors.Is(err, boundedcall.ErrUnavailable) {
+	if errors.Is(err, errLimiterLockContention) {
+		reason = "lock_contention"
+	} else if errors.Is(err, boundedcall.ErrUnavailable) {
 		reason = "backend_unavailable"
 	} else if errors.Is(err, boundedcall.ErrTimeout) {
 		reason = "timeout"
@@ -303,12 +252,11 @@ func (l *boundedRateLimiter) Close() error {
 
 func limiterOperationError(err error) error {
 	switch {
-	case errors.Is(err, olric.ErrOperationTimeout):
+	case errors.Is(err, olric.ErrOperationTimeout), errors.Is(err, context.DeadlineExceeded):
 		return fmt.Errorf("%w: %w", boundedcall.ErrTimeout, err)
-	case errors.Is(err, olric.ErrKeyTooLarge), errors.Is(err, olric.ErrEntryTooLarge):
+	case errors.Is(err, errLimiterLockContention), errors.Is(err, olric.ErrKeyTooLarge), errors.Is(err, olric.ErrEntryTooLarge):
 		return boundedcall.HealthyError(err)
 	default:
-		// Allow reports a healthy allowance, denial or contention as a nil error.
 		return err
 	}
 }

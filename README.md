@@ -45,8 +45,9 @@ v5 compatibility; v3 configurations can use `cosmoguard migrate-config`.
   one bounded local limiter per rule with the same rate, burst, and scope.
   When shared and local decisions coexist, the aggregate rate can reach the
   shared rate plus one local rate per replica, or (N + 1) times the configured
-  rate, plus local bursts around transitions. Embedded backend errors also use
-  a local decision, with no new pool or wait.
+  rate, plus local bursts around transitions. The embedded limiter also uses
+  per-key batching and local fallback, with a 500ms queue wait and a 1s
+  batch operation budget. It does not add an admission pool.
   `rateLimit.failureMode` is deprecated and ignored; the per-replica limiter
   decides on backend failure. The key remains accepted and validated in v6.
   See [cluster behavior](CONFIG.md#cluster-mode) for limits and metrics.

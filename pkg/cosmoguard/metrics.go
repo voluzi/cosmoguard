@@ -138,7 +138,7 @@ func recordBackendOperationFailure(backend, outcome string) {
 
 var limiterFallbackCounter = prometheus.NewCounterVec(prometheus.CounterOpts{
 	Name: "cosmoguard_rate_limit_local_fallback_total",
-	Help: "Per-replica rate limiter decisions when the primary limiter is unavailable.",
+	Help: "Per-replica rate limiter decisions when the primary limiter does not return a decision, including lock contention.",
 }, []string{"reason", "outcome"})
 
 var configReloadsCounter = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -170,7 +170,7 @@ func registerSharedMetrics() {
 		_ = prometheus.Register(l2StoragePressureEvictions)
 		_ = prometheus.Register(l2ImportDrops)
 		_ = prometheus.Register(l2WriteSkips)
-		for _, reason := range []string{"timeout", "capacity", "backend_error", "backend_unavailable"} {
+		for _, reason := range []string{"timeout", "capacity", "backend_error", "backend_unavailable", "lock_contention"} {
 			for _, outcome := range []string{"allowed", "denied"} {
 				limiterFallbackCounter.WithLabelValues(reason, outcome)
 			}
